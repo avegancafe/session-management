@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-06
+
+### Changed
+- `/autoname` no longer makes you wait. It runs at once, even mid-turn (before, it waited for Claude's turn to end), replies "Generating a title…", and generates the title in the background. The title is still applied with `/rename` only once no turn is running. A toast says when the title is ready (mid-turn: "applies when this turn ends") and when the session is renamed; a generation failure is a toast too, not the command's reply.
+- A title that comes back after a turn ended now waits like any other pending title if that turn ended on an open question (the desktop app's question box), and goes out at the end of a later turn without one. This supersedes the 1.3.1 note that `/autoname` was unchanged: typing it still means no question is open, but the title can now arrive after a later turn has opened one.
+
+### Fixed
+- A `/rename` by hand while a title is still being generated wins: the generated title is dropped. A second `/autoname` likewise supersedes one still generating.
+
+### Note
+- Under `-p` or the SDK the command now returns before the title exists, so a one-shot run may exit before the rename lands.
+
 ## [1.4.0] - 2026-11-17
 
 ### Removed
