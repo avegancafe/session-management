@@ -18,7 +18,7 @@ Restart Claude Code afterwards; plugins load at session start.
 | Piece | Behavior |
 |-------|----------|
 | `/session-title` | Shows the title `/autoname` last chose. |
-| `/autoname [hint]` | Re-titles the session any time from its whole history (your messages and Claude's replies; tool calls left out, long sessions cut to the first prompt plus the latest turns), then applies it with `/rename` once no turn is running, so it never closes a question Claude is asking you. Optional text after it, e.g. `/autoname mostly the bootstrap fix`, is weighed on top of the history. |
+| `/autoname [hint]` | Re-titles the session any time from its whole history (your messages and Claude's replies; tool calls left out, long sessions cut to the first prompt plus the latest turns). It runs at once, even while Claude is working, and replies straight away; the title is generated in the background and applied with `/rename` once no turn is running, so it never closes a question Claude is asking you. A toast says when the title is ready and when it lands. Optional text after it, e.g. `/autoname mostly the bootstrap fix`, is weighed on top of the history. |
 | `/archive-session [reason]` | Archives the current session (Claude desktop app only). Checks for uncommitted or unpushed work first, since archiving removes a worktree session's worktree. You can also just ask Claude to "archive this session". |
 
 Nothing renames a session on its own: a session keeps the name it was started with (`claude -n`) or that you gave it until you run `/autoname` or `/rename`. Each `/autoname` is one small Haiku call (about 60 output tokens).

@@ -127,6 +127,19 @@ let turnOpen = false
 let starts = 0 // main-loop turns begun; a change means a turn began after the end
 let ends = 0 // main-loop turns ended
 let renames = 0 // /rename runs by hand (not this mod's own)
+let runs = 0 // /autoname runs begun; a newer run's title supersedes an older one's
+
+/** Sets `turnOpen` here and in `$.state`, which outlives a reload of the module. */
+const setTurnOpen = ($: EngineInterface, open: boolean) => {
+  turnOpen = open
+  void update($, state, x => ({ ...x, turnOpen: open })).catch(() => undefined)
+}
+
+/** A toast that never throws: the title is applied whether or not it shows. */
+const toast = ($: EngineInterface, text: string) =>
+  void Promise.resolve()
+    .then(() => $.ui.toast(text))
+    .catch(() => undefined)
 
 /** The desktop app's end-of-turn tool: with an `ask`, it leaves a question box open once the turn ends. */
 const WRAP_UP = 'mcp__ccd_turn__wrap_up'
@@ -153,7 +166,9 @@ export const awaitingAnswer = (messages: readonly SessionMessage[]): boolean => 
 }
 
 /** Sends the pending title with `/rename` once the session has stood idle for SETTLE_MS.
- * `gate`: also wait while the last turn ended on an open question (a retry at a turn's end; `/autoname` itself is typed, so none is open). */
+ * `gate`: also wait while the last turn ended on an open question: a retry at a turn's end, or an `/autoname` title
+ * that arrived after a turn ended. A title that comes back with no turn ended since `/autoname` was typed needs no
+ * gate: typing it was the person acting, so no question is open. */
 const sendWhenIdle = ($: EngineInterface, { gate = false }: { gate?: boolean } = {}) => {
   if (turnOpen) return
   const seen = starts
@@ -179,10 +194,13 @@ const sendWhenIdle = ($: EngineInterface, { gate = false }: { gate?: boolean } =
     await update($, state, x => ({ ...x, pending: undefined }))
     if (renamed()) return
     if (busy()) return void (await keep(title))
-    $.command.run({ command: 'rename', args: title }).catch(async (err: unknown) => {
-      $.ui.log(`${COMMAND}: rename failed: ${err instanceof Error ? err.message : String(err)}`)
-      await keep(title) // for the next turn's end
-    })
+    $.command
+      .run({ command: 'rename', args: title })
+      .then(() => toast($, `Session renamed: ${title}`))
+      .catch(async (err: unknown) => {
+        $.ui.log(`${COMMAND}: rename failed: ${err instanceof Error ? err.message : String(err)}`)
+        await keep(title) // for the next turn's end
+      })
   })
 }
 
@@ -191,10 +209,11 @@ export const register: Register = on => {
   starts = 0
   ends = 0
   renames = 0
+  runs = 0
 
   on('turn.start', ($, e, next) => {
     if (e.agentId === undefined) {
-      turnOpen = true
+      setTurnOpen($, true)
       starts += 1
     }
     return next(e)
@@ -203,7 +222,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId !== undefined) return result
-    turnOpen = false
+    setTurnOpen($, false)
     ends += 1
     // After an interrupt the engine refuses plugin commands until the person
     // acts again; the title waits for the next turn's end.
@@ -217,6 +236,7 @@ export const register: Register = on => {
       name: AUTONAME,
       description: 'Re-title this session from its history, by the session-title convention',
       argumentHint: '[optional hint]',
+      immediate: true,
     })
     return next(e)
   })
@@ -228,18 +248,37 @@ export const register: Register = on => {
 
   // Re-titles the session on demand from everything said so far, under the
   // same RULES; anything after `/autoname` is a hint on top of the history.
+  // Immediate, so it runs at once even mid-turn: it reads the history, replies,
+  // and leaves the model call to a timer, so nothing waits on it. The title
+  // then goes out with `/rename` only while the session is idle (sendWhenIdle).
   on('command.run', { command: AUTONAME }, async ($, e) => {
+    // A module reloaded since the turn began hears that turn from `$.state`,
+    // never a stale idle.
+    if (!turnOpen && (await read($, state).catch(() => ({}) as TitleState)).turnOpen) turnOpen = true
     const history = digest(await $.session.messages())
     const hint = e.args.trim()
     if (!history && !hint) return { text: 'Nothing to title yet.' }
     const body = [history && `Session so far:\n${history}`, hint && `Hint from the person: ${clip(hint, 300)}`]
       .filter(Boolean)
       .join('\n\n')
-    const title = await generate($, body).catch(() => undefined)
-    if (!title) return { text: "Couldn't generate a title. Try `/autoname <hint>`." }
-    await update($, state, x => ({ ...x, title, pending: title }))
-    sendWhenIdle($)
-    return { text: `Renamed: ${title}` }
+    const run = ++runs
+    const named = renames
+    // Dropped if a newer /autoname began or the person renamed by hand meanwhile.
+    const stale = () => run !== runs || renames !== named
+    const endsAtRun = ends
+    $.clock.after(0, async () => {
+      const title = await generate($, body).catch(() => undefined)
+      if (stale()) return
+      if (!title) return toast($, "Couldn't generate a title. Try /autoname <hint>.")
+      await update($, state, x => (stale() ? x : { ...x, title, pending: title }))
+      if (stale()) return
+      // Idle, the rename's own toast follows at once; mid-turn, say it waits.
+      if (turnOpen) toast($, `Title ready: ${title} (applies when this turn ends)`)
+      // A turn that ended while the model worked may have ended on a question
+      // box the desktop app keeps open: a /rename now would close it.
+      sendWhenIdle($, { gate: ends !== endsAtRun })
+    })
+    return { text: 'Generating a title…' }
   })
 
   // A name the person gives by hand wins: an `/autoname` title still waiting
@@ -262,7 +301,7 @@ export const register: Register = on => {
     if (result.drop !== undefined || e.command || e.isMeta || !isFromPerson(e.origin.kind)) return result
     // The prompt entered and its turn started; held open until this mod
     // hears the end.
-    if (ends === ended) turnOpen = true
+    if (ends === ended) setTurnOpen($, true)
     return result
   })
 }
