@@ -1,6 +1,6 @@
 {
   "name": "session-management",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Keeps Claude Code session titles in `feat|fix|chore(Scope): imperative summary` form, on demand: `/autoname` titles the session from its history (it never renames a session on its own), `/session-title` shows the title it chose, and `/archive-session` archives the current desktop session.",
   "author": {
     "name": "Kyle Holzinger",

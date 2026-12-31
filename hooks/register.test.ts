@@ -46,6 +46,11 @@ const engine = (on: On, opts: Opts = {}) => {
   })
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
+  const toasts: string[] = []
+  on('ui.toast', (_$, e) => {
+    toasts.push(String((e as { text: string }).text))
+    return { value: undefined } as never
+  })
   const clock = mock.clock(on)
   /** Claude's closing message for the running turn, ending with a desktop `wrap_up` (an `ask` opens its question box). */
   const say = (wrapUp?: { recap: string; ask?: string }) =>
@@ -59,7 +64,7 @@ const engine = (on: On, opts: Opts = {}) => {
     rows.push({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 'x', text: 'ok' }] } as never)
   /** A `user` row with no words and no tool results. */
   const blankRow = () => rows.push({ role: 'user', text: '  ', toolUses: [] } as never)
-  return { renames, clock, say, toolResult, breakMessages, blankRow }
+  return { renames, toasts, clock, say, toolResult, breakMessages, blankRow }
 }
 
 /** The engine, with a model that answers `reply` and records what it was asked. */
@@ -144,6 +149,33 @@ const stubAutoname = (on: On, reply: string, history = HISTORY, opts: Opts = {})
 
 const autoname = ($: Engine, args = '') => $.command.run({ command: 'autoname', args } as never)
 
+/** What /autoname replies at once: the title comes later, from a timer. */
+const GENERATING = 'Generating a title…'
+
+/** Lets a model answer given by hand reach the mod's timer callback. */
+const flush = async () => {
+  // The mod's types carry no DOM or Node lib, so the runtime's timer is reached through globalThis.
+  const { setTimeout: later } = globalThis as unknown as { setTimeout: (f: () => void, ms: number) => unknown }
+  for (let i = 0; i < 5; i++) await new Promise<void>(resolve => void later(resolve, 0))
+}
+
+/** A model whose answers the test gives by hand, in the order it was asked. */
+const stubSlow = (on: On) => {
+  const prompts: string[] = []
+  const waiting: ((text: string) => void)[] = []
+  on('model.complete', (_$, e) => {
+    prompts.push(String(e.prompt))
+    return new Promise(resolve =>
+      waiting.push(text => resolve({ value: { isAnswered: true, text, usage: { input_tokens: 1, output_tokens: 1 } } })),
+    ) as never
+  })
+  const answer = async (i: number, text: string) => {
+    waiting[i]!(text)
+    await flush()
+  }
+  return { prompts, answer, ...engine(on, { history: HISTORY }) }
+}
+
 test('no prompt ever titles the session or calls the model', async ($, on) => {
   // A session named at launch (`claude -n`) keeps that name: nothing here sends /rename on its own.
   const { prompts, renames, clock, say } = stub(on, TITLE)
@@ -176,22 +208,26 @@ test('digest keeps the person and Claude, drops injected rows, keeps first + new
 })
 
 test('bare /autoname titles from the session history and renames', async ($, on) => {
-  const { prompts, renames, logs, clock } = stubAutoname(on, TITLE)
+  const { prompts, renames, toasts, logs, clock } = stubAutoname(on, TITLE)
   const r = await autoname($)
+  // The reply comes before the model is even asked.
+  expect(r.text).toBe(GENERATING)
+  expect(prompts).toHaveLength(0)
   await clock.advance(SETTLE_MS)
   expect(logs).toEqual([])
-  expect(r.text).toBe(`Renamed: ${TITLE}`)
   expect(prompts).toHaveLength(1)
   expect(prompts[0]).toContain('Session so far:')
   expect(prompts[0]).toContain('now add a /autoname command too')
   expect(prompts[0]).not.toContain('Hint from the person')
   expect(renames).toEqual([TITLE])
+  expect(toasts).toEqual([`Session renamed: ${TITLE}`])
   expect((await $.command.run({ command: 'session-title', args: '' } as never)).text).toBe(TITLE)
 })
 
 test('/autoname <hint> adds the hint on top of the history', async ($, on) => {
-  const { prompts } = stubAutoname(on, TITLE)
+  const { prompts, clock } = stubAutoname(on, TITLE)
   await autoname($, 'mostly the rename command')
+  await clock.advance(0)
   expect(prompts[0]).toContain('now add a /autoname command too')
   expect(prompts[0]).toContain('Hint from the person: mostly the rename command')
 })
@@ -205,16 +241,19 @@ test('/autoname with no history and no hint does nothing', async ($, on) => {
 })
 
 test('/autoname with a junk reply says so and does not rename', async ($, on) => {
-  const { renames, clock } = stubAutoname(on, 'Sure! Here is a title')
-  expect((await autoname($)).text).toContain("Couldn't generate a title")
+  const { renames, toasts, clock } = stubAutoname(on, 'Sure! Here is a title')
+  expect((await autoname($)).text).toBe(GENERATING)
   await clock.advance(SETTLE_MS)
   expect(renames).toHaveLength(0)
+  expect(toasts).toEqual(["Couldn't generate a title. Try /autoname <hint>."])
 })
 
 test('/autoname during an open turn is sent only once the turn has ended', async ($, on) => {
-  const { renames, clock } = stubAutoname(on, TITLE)
+  const { renames, toasts, clock } = stubAutoname(on, TITLE)
   const turnId = await openTurn($)
-  expect((await autoname($)).text).toBe(`Renamed: ${TITLE}`)
+  expect((await autoname($)).text).toBe(GENERATING)
+  await clock.advance(0)
+  expect(toasts).toEqual([`Title ready: ${TITLE} (applies when this turn ends)`])
   // Claude is waiting on a question or plan approval: nothing is queued.
   await clock.advance(SETTLE_MS * 20)
   expect(renames).toEqual([])
@@ -266,6 +305,7 @@ test('an interrupted turn holds the title for the next turn to end', async ($, o
   const { renames, clock } = stubAutoname(on, TITLE)
   const turnId = await openTurn($)
   await autoname($)
+  await clock.advance(0)
   await turnEnd($, turnId, { isAborted: true })
   await clock.advance(SETTLE_MS)
   expect(renames).toEqual([])
@@ -356,8 +396,9 @@ test('a provider that 4xxs on haiku falls back to the session model', async ($, 
 })
 
 test('a transient haiku error does not spend a call on the session model', async ($, on) => {
-  const { models, renames, clock } = stubManaged(on, 'rate-limited')
-  expect((await autonameSettled($, clock)).text).toContain("Couldn't generate a title")
+  const { models, renames, toasts, clock } = stubManaged(on, 'rate-limited')
+  await autonameSettled($, clock)
+  expect(toasts[0]).toContain("Couldn't generate a title")
   expect(renames).toEqual([])
   expect(models).toEqual(['haiku'])
 })
@@ -420,7 +461,7 @@ test('/autoname right after a turn that ended on a question still renames', asyn
   await turnEnd($, turnId)
   await clock.advance(SETTLE_MS)
   expect(renames).toEqual([])
-  expect((await autoname($)).text).toBe(`Renamed: ${TITLE}`)
+  expect((await autoname($)).text).toBe(GENERATING)
   await clock.advance(SETTLE_MS)
   expect(renames).toEqual([TITLE])
 })
@@ -453,5 +494,69 @@ test('an unreadable transcript holds a pending title rather than risk closing a 
   await turnEnd($, turnId)
   await clock.advance(SETTLE_MS * 4)
   expect(renames).toEqual([])
+  expect(await shown($)).toBe(TITLE)
+})
+
+test('/autoname replies before the model answers, and the title lands once it does', async ($, on) => {
+  const { prompts, answer, renames, toasts, clock } = stubSlow(on)
+  const turnId = await openTurn($)
+  expect((await autoname($)).text).toBe(GENERATING)
+  await clock.advance(0)
+  expect(prompts).toHaveLength(1)
+  expect(await shown($)).toBe('(no title yet)')
+  await answer(0, TITLE)
+  expect(toasts).toEqual([`Title ready: ${TITLE} (applies when this turn ends)`])
+  await clock.advance(SETTLE_MS * 4)
+  expect(renames).toEqual([])
+  await turnEnd($, turnId)
+  await clock.advance(SETTLE_MS)
+  expect(renames).toEqual([TITLE])
+  expect(toasts.at(-1)).toBe(`Session renamed: ${TITLE}`)
+})
+
+test('a title that arrives after its turn ended on a question waits for a turn without one', async ($, on) => {
+  const { answer, renames, clock, say } = stubSlow(on)
+  const turnId = await openTurn($)
+  await autoname($)
+  await clock.advance(0)
+  say({ recap: 'Built it.', ask: 'Commit this?' })
+  await turnEnd($, turnId)
+  await clock.advance(SETTLE_MS)
+  await answer(0, TITLE)
+  await clock.advance(SETTLE_MS * 20)
+  // The question box is still open: a /rename row would close it.
+  expect(renames).toEqual([])
+  const next = await openTurn($, 'yes')
+  say({ recap: 'Committed.' })
+  await turnEnd($, next)
+  await clock.advance(SETTLE_MS)
+  expect(renames).toEqual([TITLE])
+})
+
+test('a /rename by hand while the title is being generated wins', async ($, on) => {
+  const { answer, renames, toasts, clock } = stubSlow(on)
+  await autoname($)
+  await clock.advance(0)
+  await $.command.run({ command: 'rename', args: 'my own name' } as never)
+  await answer(0, TITLE)
+  await clock.advance(SETTLE_MS * 4)
+  expect(renames).toEqual(['my own name'])
+  expect(toasts).toEqual([])
+  expect(await shown($)).toBe('(no title yet)')
+})
+
+test('a second /autoname supersedes one still generating', async ($, on) => {
+  const { prompts, answer, renames, clock } = stubSlow(on)
+  await autoname($, 'first try')
+  await clock.advance(0)
+  await autoname($, 'second try')
+  await clock.advance(0)
+  expect(prompts).toHaveLength(2)
+  await answer(1, TITLE)
+  await clock.advance(SETTLE_MS)
+  expect(renames).toEqual([TITLE])
+  await answer(0, 'fix(Other): an older title')
+  await clock.advance(SETTLE_MS * 4)
+  expect(renames).toEqual([TITLE])
   expect(await shown($)).toBe(TITLE)
 })
